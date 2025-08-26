@@ -1,128 +1,129 @@
+# services/recommendation_service.py
+
 import logging
-from typing import List
-from models.data_models import Item, FinalResponse, RecommendationResult
+import math
+from typing import List, Dict, Any, Optional
+from models.data_models import Item, CalculationResult, PlacedItem
 from core.packing_engine import PackingEngine
 from core.config import SUBSCRIPTION_BINS, CUSTOM_MAX_HEIGHT
-from llm.gemini_client import GeminiClient
-from llm.plan_analyzer import PlanAnalyzer
-from llm.report_generator import ReportGenerator
-import math
-from llm.property_enricher import PropertyEnricher # Thêm import mới
 
 logger = logging.getLogger(__name__)
 
 class RecommendationService:
     def __init__(self):
         self.packing_engine = PackingEngine()
-        gemini_client = GeminiClient()
-        self.plan_analyzer = PlanAnalyzer(gemini_client)
-        self.report_generator = ReportGenerator(gemini_client)
-        self.property_enricher = PropertyEnricher(gemini_client) # Khởi tạo
         logger.info("RecommendationService initialized.")
 
-    def _calculate_custom_bin(self, items: List[Item]) -> dict:
-        """
-        Calculates the initial custom bin size based on both the total volume
-        and the maximum dimensions of any single item.
-        """
+    def _calculate_actual_bounding_box(self, placed_items: List[PlacedItem]) -> Dict[str, float]:
+        if not placed_items:
+            return {"width": 0, "height": 0, "depth": 0}
+        max_x, max_y, max_z = 0, 0, 0
+        for item in placed_items:
+            pos, dims = item.position, item.dimensions_after_rotation
+            end_x, end_y, end_z = pos[0] + dims[0], pos[1] + dims[1], pos[2] + dims[2]
+            if end_x > max_x: max_x = end_x
+            if end_y > max_y: max_y = end_y
+            if end_z > max_z: max_z = end_z
+        return {"width": math.ceil(max_x), "height": math.ceil(max_z), "depth": math.ceil(max_y)}
+
+    
+    def _calculate_custom_bin(self, items: List[Item]) -> Dict[str, Any]:
         if not items:
             return {"name": "Custom", "width": 0, "height": 0, "depth": 0}
 
-        # 1. Calculate dimensions based on total volume (volume constraint)
-        total_volume = sum(item.width * item.height * item.depth for item in items)
-        # Increase buffer to 40% to be safer with complex shapes
-        required_volume = total_volume * 1.4
+        total_floor_area = 0
+        max_item_dimension = 0
+        for item in items:
+            dims = sorted([item.width, item.height, item.depth])
+            # Giả định các vật phẩm được đặt để tối thiểu hóa diện tích sàn
+            if dims[2] <= CUSTOM_MAX_HEIGHT:
+                floor_area = dims[0] * dims[1]
+            else:
+                floor_area = dims[1] * dims[2]
+            total_floor_area += floor_area
+            max_item_dimension = max(max_item_dimension, dims[2])
+
+        # Thêm một khoảng đệm cho việc xếp đặt không hiệu quả
+        required_floor_area = total_floor_area * 1.3
+        side_from_area = math.sqrt(required_floor_area)
+
+        # Cạnh cuối cùng phải đủ lớn để chứa cạnh lớn nhất của vật phẩm lớn nhất
+        final_side = max(side_from_area, max_item_dimension)
         
-        height_from_volume = CUSTOM_MAX_HEIGHT
-        area = required_volume / height_from_volume if height_from_volume > 0 else 0
-        width_from_volume = depth_from_volume = math.sqrt(area) if area > 0 else 0
+        final_width = math.ceil(final_side)
+        final_depth = math.ceil(final_side)
+        final_height = CUSTOM_MAX_HEIGHT # Luôn bắt đầu với chiều cao tối đa để tạo sự linh hoạt
 
-        # 2. Find the maximum dimensions required by any single item (shape constraint)
-        max_item_width = max(item.width for item in items)
-        max_item_height = max(item.height for item in items)
-        max_item_depth = max(item.depth for item in items)
-
-        # Check for impossible items that exceed the absolute height limit
-        if max_item_height > CUSTOM_MAX_HEIGHT:
-            logger.error(f"An item with height {max_item_height}mm exceeds the CUSTOM_MAX_HEIGHT of {CUSTOM_MAX_HEIGHT}mm.")
-            # This case is logically impossible to pack. We should fail early.
-            raise ValueError(f"Không thể xếp vật phẩm cao {max_item_height}mm vào kho có chiều cao tối đa {CUSTOM_MAX_HEIGHT}mm.")
-
-        # 3. The final initial dimensions must satisfy BOTH constraints
-        final_width = max(width_from_volume, max_item_width)
-        final_height = CUSTOM_MAX_HEIGHT  # Height is fixed
-        final_depth = max(depth_from_volume, max_item_depth)
-
-        logger.info(f"Calculated initial custom bin dimensions: {final_width:.0f}x{final_height:.0f}x{final_depth:.0f} "
-                    f"(based on max item dims [{max_item_width:.0f}, {max_item_height:.0f}, {max_item_depth:.0f}] "
-                    f"and volume estimate)")
-                
+        logger.info(f"Calculated robust initial custom bin dimensions (Area-based): {final_width}x{final_depth}x{final_height}")
+            
         return {"name": "Custom", "width": final_width, "height": final_height, "depth": final_depth}
-
-    def create_recommendation(self, items: List[Item]) -> FinalResponse:
-        # *** BƯỚC MỚI: LÀM GIÀU DỮ LIỆU ***
-        enriched_items = self.property_enricher.enrich_items(items)
-
-        # 1. Thử với gói 1m³
+  
+    def create_recommendation(self, items: List[Item], optimization_weights: Optional[Dict[str, int]] = None) -> CalculationResult:
         logger.info("Attempting to pack into 1m³ subscription.")
         bin_1m3_config = SUBSCRIPTION_BINS["1m³"]
-        # Sử dụng enriched_items thay vì items
-        candidates_1m3 = self.packing_engine.generate_packing_candidates(enriched_items, bin_1m3_config)
-        logger.debug(f"Found {len(candidates_1m3)} valid candidates for 1m³ bin.")
-        
-        if candidates_1m3:
-            best_plan_idx, analysis = self.plan_analyzer.analyze_and_select_plan(candidates_1m3)
-            best_plan = candidates_1m3[best_plan_idx]
-            result = RecommendationResult(recommended_subscription="1m³", best_plan=best_plan)
-            summary = self.report_generator.generate_summary(result, analysis)
-            logger.info("Recommendation found for 1m³ subscription.")
-            return FinalResponse(subscription_recommendation=result, natural_language_summary=summary)
+        plans_1m3 = self.packing_engine.generate_packing_candidates(items, bin_1m3_config, optimization_weights)
+        if plans_1m3:
+            logger.info("Successfully packed into 1m³ bin.")
+            return CalculationResult(recommended_subscription="1m³", possible_plans=plans_1m3)
 
-        # 2. Thử với gói 2m³
-        logger.info("1m³ failed. Attempting to pack into 2m³ subscription.")
+        logger.info("1m³ packing failed. Attempting to pack into 2m³ subscription.")
         bin_2m3_config = SUBSCRIPTION_BINS["2m³"]
-        candidates_2m3 = self.packing_engine.generate_packing_candidates(items, bin_2m3_config)
-        logger.debug(f"Found {len(candidates_2m3)} valid candidates for 2m³ bin.")
+        plans_2m3 = self.packing_engine.generate_packing_candidates(items, bin_2m3_config, optimization_weights)
+        if plans_2m3:
+            logger.info("Successfully packed into 2m³ bin.")
+            return CalculationResult(recommended_subscription="2m³", possible_plans=plans_2m3)
 
-        if candidates_2m3:
-            best_plan_idx, analysis = self.plan_analyzer.analyze_and_select_plan(candidates_2m3)
-            best_plan = candidates_2m3[best_plan_idx]
-            result = RecommendationResult(recommended_subscription="2m³", best_plan=best_plan)
-            summary = self.report_generator.generate_summary(result, analysis)
-            logger.info("Recommendation found for 2m³ subscription.")
-            return FinalResponse(subscription_recommendation=result, natural_language_summary=summary)
+        logger.info("2m³ packing failed. Calculating custom subscription.")
+        initial_custom_bin_config = self._calculate_custom_bin(items)
 
-        # 3. Tính toán gói Custom với logic mới
-        logger.info("2m³ failed. Calculating custom subscription with robust logic.")
-        try:
-            custom_bin_config = self._calculate_custom_bin(items)
-        except ValueError as e:
-            logger.error(f"Failed to calculate custom bin due to impossible item dimensions: {e}")
-            raise Exception(str(e)) from e
+        initial_plans = self.packing_engine.generate_packing_candidates(items, initial_custom_bin_config, optimization_weights)
 
-        for i in range(5):
-            logger.info(f"Attempting custom packing, try #{i+1} with dimensions: "
-                        f"{custom_bin_config['width']:.0f}x{custom_bin_config['height']:.0f}x{custom_bin_config['depth']:.0f}")
-            
-            custom_candidates = self.packing_engine.generate_packing_candidates(items, custom_bin_config)
-            logger.debug(f"Found {len(custom_candidates)} valid candidates for custom bin.")
-            
-            if custom_candidates:
-                best_plan_idx, analysis = self.plan_analyzer.analyze_and_select_plan(custom_candidates)
-                best_plan = custom_candidates[best_plan_idx]
-                
-                result = RecommendationResult(
-                    recommended_subscription="Custom",
-                    custom_dimensions=best_plan.bin_dimensions,
-                    best_plan=best_plan
-                )
-                summary = self.report_generator.generate_summary(result, analysis)
-                logger.info(f"Recommendation found for Custom subscription with dimensions {best_plan.bin_dimensions}.")
-                return FinalResponse(subscription_recommendation=result, natural_language_summary=summary)
-            
-            logger.warning(f"Custom packing try #{i+1} failed. Increasing bin width/depth by 10%.")
-            custom_bin_config["width"] *= 1.1
-            custom_bin_config["depth"] *= 1.1
+        if not initial_plans:
+            logger.error("Could not find a suitable packing solution even with the smart custom bin.")
+            return CalculationResult(recommended_subscription="Custom", possible_plans=[])
+
+        return self.refine_custom_plan(initial_plans, items, optimization_weights)
+
+    def refine_custom_plan(self, initial_plans: List[Any], items: List[Item], optimization_weights: Optional[Dict[str, int]] = None) -> CalculationResult:
+        logger.info("Initial custom packing successful. Now attempting to shrink the bin.")
+        first_successful_plan = initial_plans[0]
+
+        shrunk_dims_mm = self._calculate_actual_bounding_box(first_successful_plan.placed_items)
         
-        logger.error("Could not find a suitable packing solution even with a custom bin after 5 attempts.")
-        raise Exception("Không thể tìm thấy phương án sắp xếp phù hợp. Vui lòng kiểm tra lại kích thước các vật phẩm, có thể chúng quá lớn hoặc có hình dạng quá phức tạp để xếp cùng nhau.")
+        if shrunk_dims_mm["height"] > CUSTOM_MAX_HEIGHT:
+            logger.warning(
+                f"Shrinking is not possible as the required height ({shrunk_dims_mm['height']}mm) "
+                f"exceeds the maximum allowed height ({CUSTOM_MAX_HEIGHT}mm). "
+                f"Using the initial custom plan's dimensions."
+            )
+            return CalculationResult(
+                recommended_subscription="Custom",
+                custom_dimensions=first_successful_plan.bin_dimensions,
+                possible_plans=initial_plans
+            )
+        
+        shrunk_bin_config = {
+            "name": "Custom (Shrunk)",
+            "width": shrunk_dims_mm["width"] + 1,
+            "height": shrunk_dims_mm["height"] + 1,
+            "depth": shrunk_dims_mm["depth"] + 1
+        }
+
+        logger.info(f"Shrunk bin calculated to {shrunk_bin_config['width']}x{shrunk_bin_config['depth']}x{shrunk_bin_config['height']}mm. Re-validating packing.")
+        
+        refined_plans = self.packing_engine.generate_packing_candidates(items, shrunk_bin_config, optimization_weights)
+        
+        if refined_plans:
+            logger.info("SUCCESS: Re-packing in shrunk bin was successful. Using refined dimensions.")
+            return CalculationResult(
+                recommended_subscription="Custom",
+                custom_dimensions=refined_plans[0].bin_dimensions,
+                possible_plans=refined_plans
+            )
+        else:
+            logger.warning("Re-packing in shrunk bin failed. Falling back to the initial, safer dimensions.")
+            return CalculationResult(
+                recommended_subscription="Custom",
+                custom_dimensions=first_successful_plan.bin_dimensions,
+                possible_plans=initial_plans
+            )
